@@ -47,18 +47,16 @@ propagation of changed fields.
 
 ## Installation
 
-Install straight from the plugin file (once this repo is on GitHub, replace
-`<user>` with your GitHub username; nb converts GitHub blob URLs to raw URLs
-automatically):
+Install straight from the plugin file:
 
 ```bash
-nb plugins install https://github.com/<user>/nb-buku-plugin/blob/main/buku.nb-plugin
+nb plugins install https://github.com/datawizard93/nb-buku-plugin/blob/main/buku.nb-plugin
 ```
 
 Or from a local checkout:
 
 ```bash
-nb plugins install /path/to/nb-buku-plugin/buku.nb-plugin
+nb plugins install /path/to/nb-buku-plugin-dir/buku.nb-plugin
 ```
 
 nb copies the file into `${NB_DIR}/.plugins/buku.nb-plugin` and loads it on
