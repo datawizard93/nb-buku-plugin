@@ -1,0 +1,1586 @@
+#!/usr/bin/env bash
+###############################################################################
+# buku.nb-plugin
+#
+# An `nb` plugin that bridges `nb` bookmarks and the `buku` bookmark manager.
+#
+# Commands:
+#   nb buku import  - import buku bookmarks into an nb notebook
+#   nb buku export  - export nb bookmarks into buku
+#   nb buku sync    - additive sync in both directions
+#   nb buku add     - add a URL to buku and mirror it in nb
+#   nb buku search  - search buku from inside nb
+#
+# Requirements: nb, buku, python3
+#
+# https://github.com/xwmx/nb
+# https://github.com/jarun/buku
+###############################################################################
+
+# Configuration (environment variables):
+#   NB_BUKU_DEFAULT_NOTEBOOK  nb notebook used when --to/--from are omitted
+#                             (default: Bookmarks)
+#   NB_BUKU_BUKU_BIN          buku executable name or path (default: buku)
+
+: "${NB_BUKU_DEFAULT_NOTEBOOK:=Bookmarks}"
+
+_subcommands add "buku"
+
+_buku_plugin_usage() {
+  cat <<'HEREDOC'
+Usage:
+  nb buku import [--to <notebook>:<folder>/] [--dry-run] [--verbose]
+  nb buku export [--from <notebook>:<folder>/ | --all] [--dry-run] [--verbose]
+  nb buku sync   [--to <notebook>:<folder>/] [--from <notebook>:<folder>/ | --all]
+                 [--dry-run] [--verbose]
+  nb buku add <url> [--to <notebook>:<folder>/] [--tags <tag1>,<tag2>...]
+             [--title <title>] [--comment <text>] [--offline]
+             [--dry-run] [--verbose]
+  nb buku search [<buku-options>...] <query>...
+  nb buku help
+
+Subcommands:
+  import   Import buku bookmarks into nb (buku -> nb).
+  export   Export nb bookmarks into buku (nb -> buku).
+  sync     Import, then export. Additive: existing entries are never changed
+           or deleted. Future: an --update mode is planned.
+  add      Add a URL to buku and mirror the resulting record in nb.
+  search   Run a buku search and print the results.
+  help     Show this help.
+
+Options:
+  --to <selector>      Target nb notebook/folder (default: Bookmarks:).
+  --from <selector>    Source nb notebook/folder (export/sync; default: Bookmarks:).
+  --all                Export from all global, unarchived notebooks.
+  --tags <a,b,...>     Tags for `nb buku add`.
+  --title <title>      Title for `nb buku add`.
+  --comment <text>     Description/comment for `nb buku add`.
+  --offline            Do not fetch page metadata when adding to buku.
+  --dry-run            Show what would happen without writing anything.
+  --verbose            Print per-item details.
+
+Defaults:
+  Import target and export source: Bookmarks notebook (root folder).
+  The notebook is created automatically when importing into a missing notebook.
+
+Mapping (identity is the exact URL string):
+  buku URL             <-> <url> line in an nb .bookmark.md file
+  buku title           <-> H1 title (nb's " (host)" suffix is stripped on export)
+  buku tags            <-> ## Tags (#tag tokens)
+  buku description     <-> ## Comment (fallback: ## Description on export)
+
+Notes:
+  - Import and export do not fetch pages from the network.
+  - `nb buku add` fetches metadata like buku normally does unless --offline.
+  - A password-locked buku database must be unlocked with `buku -k` first;
+    the plugin never prompts for or stores the buku password.
+  - Encrypted nb bookmarks (*.bookmark.md.enc) are skipped on export.
+HEREDOC
+}
+
+_subcommands describe "buku" <<HEREDOC
+$(_buku_plugin_usage)
+HEREDOC
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+_buku_plugin_error() {
+  printf 'buku: %s\n' "${1:-}" >&2
+}
+
+_buku_plugin_warn() {
+  printf 'buku: %s\n' "${1:-}" >&2
+}
+
+_buku_plugin_locked_error() {
+  _buku_plugin_error "the buku database is locked."
+  printf 'Unlock it first with `buku -k` (or `buku --unlock`), then re-lock with `buku -l` when finished.\n' >&2
+}
+
+_buku_plugin_buku_bin() {
+  printf '%s\n' "${NB_BUKU_BUKU_BIN:-buku}"
+}
+
+_buku_plugin_require_buku() {
+  local _bin
+  _bin="$(_buku_plugin_buku_bin)"
+  if ! command -v "${_bin}" >/dev/null 2>&1; then
+    _buku_plugin_error "buku not found ('${_bin}'). Install buku or set NB_BUKU_BUKU_BIN."
+    return 127
+  fi
+  return 0
+}
+
+_buku_plugin_require_python() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    _buku_plugin_error "python3 is required but was not found in PATH."
+    return 127
+  fi
+  return 0
+}
+
+_buku_plugin_require_tools() {
+  _buku_plugin_require_buku || return $?
+  _buku_plugin_require_python || return $?
+  return 0
+}
+
+# _buku_plugin_parse_selector <selector>
+#
+# Sets globals:
+#   _BUKU_SEL_NOTEBOOK  notebook name
+#   _BUKU_SEL_FOLDER    folder path relative to the notebook (no leading/trailing slash)
+#
+# Accepted forms: Notebook, Notebook:, Notebook:folder/, Notebook:folder/sub/
+_buku_plugin_parse_selector() {
+  local _selector="${1:-}"
+  local _notebook=""
+  local _folder=""
+
+  if [[ "${_selector}" == *:* ]]; then
+    _notebook="${_selector%%:*}"
+    _folder="${_selector#*:}"
+  else
+    _notebook="${_selector}"
+  fi
+
+  _folder="${_folder#/}"
+  _folder="${_folder%/}"
+
+  if [[ -z "${_notebook:-}" ]]; then
+    _notebook="${NB_BUKU_DEFAULT_NOTEBOOK}"
+  fi
+
+  # Basic safety checks: notebook names are single path components.
+  if [[ "${_notebook}" == "." || "${_notebook}" == ".." || "${_notebook}" == */* || "${_notebook}" == .* ]]; then
+    _buku_plugin_error "invalid notebook name: '${_notebook}'"
+    return 1
+  fi
+
+  # Folder path: reject absolute paths, empty components, '.' and '..'.
+  if [[ "${_folder}" == /* ]]; then
+    _buku_plugin_error "invalid folder path: '${_folder}'"
+    return 1
+  fi
+  if [[ -n "${_folder}" ]]; then
+    local _part
+    local _ifs_save="${IFS}"
+    IFS='/'
+    for _part in ${_folder}; do
+      if [[ -z "${_part}" || "${_part}" == "." || "${_part}" == ".." || "${_part}" == .* ]]; then
+        IFS="${_ifs_save}"
+        _buku_plugin_error "invalid folder path: '${_folder}'"
+        return 1
+      fi
+    done
+    IFS="${_ifs_save}"
+  fi
+
+  _BUKU_SEL_NOTEBOOK="${_notebook}"
+  _BUKU_SEL_FOLDER="${_folder}"
+  return 0
+}
+
+_buku_plugin_selector_label() {
+  local _notebook="${1:-}"
+  local _folder="${2:-}"
+  if [[ -n "${_folder}" ]]; then
+    printf '%s:%s/' "${_notebook}" "${_folder}"
+  else
+    printf '%s:' "${_notebook}"
+  fi
+}
+
+# Print the filesystem path for a global notebook, or return 1.
+_buku_plugin_notebook_path() {
+  local _name="${1:-}"
+  local _path=""
+  if [[ -z "${_name}" ]]; then
+    return 1
+  fi
+  _path="$(_notebooks show "${_name}" --path 2>/dev/null)" || return 1
+  if [[ -n "${_path}" && -d "${_path}" ]]; then
+    printf '%s\n' "${_path}"
+    return 0
+  fi
+  return 1
+}
+
+# Create a global notebook if it does not exist. Returns 1 on failure.
+_buku_plugin_ensure_notebook() {
+  local _name="${1:-}"
+  local _path=""
+  if _path="$(_buku_plugin_notebook_path "${_name}")"; then
+    return 0
+  fi
+  if ! ( _notebooks add "${_name}" ) >/dev/null 2>&1; then
+    return 1
+  fi
+  _buku_plugin_notebook_path "${_name}" >/dev/null 2>&1
+}
+
+# Fetch all buku records as a JSON array on stdout.
+# Returns 0 on success, 2 when the database is locked, 1 on other errors.
+_buku_plugin_records_json() {
+  local _bin
+  local _errfile=""
+  local _stdout=""
+  local _stderr=""
+  local _rc=0
+  local _json=""
+
+  _bin="$(_buku_plugin_buku_bin)"
+  _errfile="$(mktemp "${TMPDIR:-/tmp}/nb-buku-err.XXXXXX")" || return 1
+
+  _stdout="$("${_bin}" --nostdin --np -p -j 2>"${_errfile}")" || _rc=$?
+  _stderr="$(cat "${_errfile}" 2>/dev/null || true)"
+  rm -f "${_errfile}" || true
+
+  if [[ "${_stderr}${_stdout}" == *"Unlock database first"* ]]; then
+    _buku_plugin_locked_error
+    return 2
+  fi
+
+  if [[ "${_stdout}" != *"["* ]]; then
+    if (( _rc != 0 )); then
+      _buku_plugin_error "buku failed (exit ${_rc}): ${_stderr:-${_stdout}}"
+      return 1
+    fi
+    # Empty database: buku prints "[ERROR] 0 records" on stderr, or a one-time
+    # "DB file is being created" notice on stdout.
+    printf '[]\n'
+    return 0
+  fi
+
+  _json="$(
+    printf '%s' "${_stdout}" | python3 -c '
+import json
+import sys
+
+raw = sys.stdin.read()
+idx = raw.find("[")
+decoder = json.JSONDecoder()
+while idx != -1:
+    try:
+        data, _end = decoder.raw_decode(raw[idx:])
+    except Exception:
+        data = None
+    if isinstance(data, list):
+        json.dump(data, sys.stdout, ensure_ascii=False)
+        sys.exit(0)
+    idx = raw.find("[", idx + 1)
+sys.exit(3)
+' 2>/dev/null
+  )" || _json=""
+
+  if [[ -z "${_json}" ]]; then
+    _buku_plugin_error "unable to parse buku output: ${_stdout:0:200}"
+    return 1
+  fi
+
+  printf '%s\n' "${_json}"
+  return 0
+}
+
+# _buku_plugin_nb_add <notebook> <folder> <url> <title> <tags-comma> <comment>
+#
+# Adds one bookmark to nb using nb's own internal bookmark machinery, inside a
+# subshell so a fatal nb error cannot terminate the whole import loop.
+_buku_plugin_nb_add() {
+  local _notebook="${1:-}"
+  local _folder="${2:-}"
+  local _url="${3:-}"
+  local _title="${4:-}"
+  local _tags="${5:-}"
+  local _comment="${6:-}"
+
+  local _selector="${_notebook}:"
+  if [[ -n "${_folder}" ]]; then
+    _selector="${_notebook}:${_folder}/"
+  fi
+
+  local -a _opts=(--no-request --skip-folder-prompt)
+  if [[ -n "${_title}" ]]; then
+    _opts+=(--title "${_title}")
+  fi
+  if [[ -n "${_tags}" ]]; then
+    _opts+=(--tags "${_tags}")
+  fi
+  if [[ -n "${_comment}" ]]; then
+    _opts+=(--comment "${_comment}")
+  fi
+
+  (
+    _notebooks select "${_notebook}" >/dev/null 2>&1 || exit 1
+    _bookmark "${_selector}" "${_url}" "${_opts[@]}"
+  )
+}
+
+# Embedded Python helper. Modes:
+#   import-plan <records.json> <nb_path> <plan_file> <counts_file> <dry_run> <verbose>
+#   record-fields <records.json> <url>
+#   has-url <nb_path> <url>
+#   export <records.json> <buku_bin> <dry_run> <verbose> <mode> <nb_dir> <nb_path> <folder>
+_buku_plugin_python() {
+  python3 - "$@" <<'PY'
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+KNOWN_SECTIONS = {
+    "Description", "Comment", "Quote", "Related", "Source", "Content", "Tags",
+}
+H1_RE = re.compile(r"^#\s+(.*\S)\s*$")
+URL_LINE_RE = re.compile(r"^<(.+)>\s*$")
+SECTION_RE = re.compile(r"^##\s+(\w+)\s*$")
+TAG_RE = re.compile(r"#([^\s#]+)")
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+
+
+def eprint(*args):
+    print(*args, file=sys.stderr)
+
+
+def load_records(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, list):
+        raise ValueError("records file does not contain a JSON array")
+    return [item for item in data if isinstance(item, dict)]
+
+
+def clean_single_line(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def clean_multiline(text):
+    text = str(text or "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip()
+
+
+def normalize_tag(tag):
+    tag = str(tag or "").strip().lstrip("#")
+    tag = re.sub(r"\s+", "-", tag)
+    return tag.strip()
+
+
+def buku_tags_to_list(raw):
+    if isinstance(raw, list):
+        parts = [str(part) for part in raw]
+    else:
+        parts = str(raw or "").split(",")
+    tags = []
+    seen = set()
+    for part in parts:
+        tag = normalize_tag(part)
+        if tag and tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+    return tags
+
+
+def buku_record_for_nb(record):
+    return {
+        "url": str(record.get("uri") or "").strip(),
+        "title": clean_single_line(record.get("title") or ""),
+        "tags": buku_tags_to_list(record.get("tags") or ""),
+        "comment": clean_multiline(record.get("description") or ""),
+    }
+
+
+def walk_bookmark_files(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if name.endswith(".bookmark.md.enc"):
+                yield os.path.join(dirpath, name), True
+            elif name.endswith(".bookmark.md"):
+                yield os.path.join(dirpath, name), False
+
+
+def read_nb_url(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.rstrip("\r\n")
+                if line.startswith("## "):
+                    return ""
+                match = URL_LINE_RE.match(line)
+                if match:
+                    return match.group(1).strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def scan_nb_urls(root):
+    urls = set()
+    if not root or not os.path.isdir(root):
+        return urls
+    for path, is_encrypted in walk_bookmark_files(root):
+        if is_encrypted:
+            continue
+        url = read_nb_url(path)
+        if url:
+            urls.add(url)
+    return urls
+
+
+def strip_nb_domain_suffix(title, url):
+    if not title or not url:
+        return title
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        host = ""
+    if not host:
+        return title
+    if title.lower() == "(" + host.lower() + ")":
+        return ""
+    suffix = " (" + host + ")"
+    if len(title) > len(suffix) and title[-len(suffix):].lower() == suffix.lower():
+        return title[:-len(suffix)]
+    return title
+
+
+def parse_nb_bookmark(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return {"url": "", "title": "", "tags": [], "comment": ""}
+
+    title = ""
+    url = ""
+    sections = {}
+    current = None
+    buf = []
+    in_fence = False
+    wanted = {"Comment", "Description", "Tags"}
+
+    def flush():
+        nonlocal buf
+        if current in wanted:
+            sections.setdefault(current, []).append("\n".join(buf))
+        buf = []
+
+    for raw_line in lines:
+        line = raw_line.rstrip("\r")
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            if current in wanted:
+                buf.append(line)
+            continue
+        if not in_fence:
+            section_match = SECTION_RE.match(line)
+            if section_match and section_match.group(1) in KNOWN_SECTIONS:
+                flush()
+                current = section_match.group(1)
+                continue
+            if current is None:
+                if not title:
+                    title_match = H1_RE.match(line)
+                    if title_match:
+                        title = title_match.group(1).strip()
+                        continue
+                if not url:
+                    url_match = URL_LINE_RE.match(line)
+                    if url_match:
+                        url = url_match.group(1).strip()
+                        continue
+        if current in wanted:
+            buf.append(line)
+    flush()
+
+    tags = []
+    seen_tags = set()
+    for block in sections.get("Tags", []):
+        for match in TAG_RE.finditer(block):
+            tag = match.group(1).strip()
+            if tag and tag not in seen_tags:
+                seen_tags.add(tag)
+                tags.append(tag)
+
+    comment_blocks = [block.strip() for block in sections.get("Comment", []) if block.strip()]
+    description_blocks = [block.strip() for block in sections.get("Description", []) if block.strip()]
+    comment = "\n\n".join(comment_blocks)
+    description = "\n\n".join(description_blocks)
+    description = comment if comment else description
+
+    return {
+        "url": url,
+        "title": strip_nb_domain_suffix(title, url).strip(),
+        "tags": tags,
+        "comment": description,
+    }
+
+
+def mode_import_plan(args):
+    records_path, nb_path, plan_path, counts_path, dry_s, _verbose_s = args[:6]
+    dry = dry_s == "1"
+    total = existing_count = buku_dups = invalid = 0
+    plan = []
+    seen_urls = set()
+
+    records = load_records(records_path)
+    total = len(records)
+    existing = scan_nb_urls(nb_path) if nb_path else set()
+
+    for record in records:
+        bookmark = buku_record_for_nb(record)
+        url = bookmark["url"]
+        if not url or any(ch.isspace() for ch in url):
+            invalid += 1
+            continue
+        if url in seen_urls:
+            buku_dups += 1
+            continue
+        seen_urls.add(url)
+        if url in existing:
+            existing_count += 1
+            continue
+        plan.append(bookmark)
+
+    with open(plan_path, "wb") as handle:
+        for bookmark in plan:
+            payload = (
+                bookmark["url"] + "\0"
+                + bookmark["title"] + "\0"
+                + ",".join(bookmark["tags"]) + "\0"
+                + bookmark["comment"] + "\0"
+            )
+            handle.write(payload.encode("utf-8"))
+
+    with open(counts_path, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(str(value) for value in [
+            total, existing_count, buku_dups, invalid, len(plan),
+        ]) + "\n")
+
+    if dry:
+        if plan:
+            print("Dry run: would add %d bookmark(s) to nb:" % len(plan))
+            for bookmark in plan:
+                print("  + %s : %s" % (bookmark["title"] or "(no title)", bookmark["url"]))
+        else:
+            print("Dry run: no new bookmarks to add to nb.")
+    return 0
+
+
+def mode_record_fields(args):
+    records_path, url = args[0], args[1]
+    for record in load_records(records_path):
+        if str(record.get("uri") or "").strip() == url:
+            bookmark = buku_record_for_nb(record)
+            payload = (
+                bookmark["url"] + "\0"
+                + bookmark["title"] + "\0"
+                + ",".join(bookmark["tags"]) + "\0"
+                + bookmark["comment"] + "\0"
+            )
+            sys.stdout.buffer.write(payload.encode("utf-8"))
+            return 0
+    return 1
+
+
+def mode_has_url(args):
+    nb_path, url = args[0], args[1]
+    if not nb_path or not os.path.isdir(nb_path):
+        return 1
+    return 0 if url in scan_nb_urls(nb_path) else 1
+
+
+def collect_export_roots(args):
+    mode, nb_dir, nb_path, folder = args[0], args[1], args[2], args[3]
+    roots = []
+    if mode == "all":
+        if nb_dir and os.path.isdir(nb_dir):
+            for name in sorted(os.listdir(nb_dir)):
+                if name.startswith("."):
+                    continue
+                candidate = os.path.join(nb_dir, name)
+                if not os.path.isdir(candidate):
+                    continue
+                if not os.path.isdir(os.path.join(candidate, ".git")):
+                    continue
+                if os.path.exists(os.path.join(candidate, ".archived")):
+                    continue
+                roots.append(candidate)
+    else:
+        if nb_path:
+            if folder:
+                roots.append(os.path.join(nb_path, folder))
+            else:
+                roots.append(nb_path)
+    return roots
+
+
+def mode_export(args):
+    records_path, buku_bin, dry_s, verbose_s, mode, nb_dir, nb_path, folder = args[:8]
+    dry = dry_s == "1"
+    verbose = verbose_s == "1"
+
+    existing = set()
+    for record in load_records(records_path):
+        url = str(record.get("uri") or "").strip()
+        if url:
+            existing.add(url)
+
+    roots = collect_export_roots([mode, nb_dir, nb_path, folder])
+    scanned = 0
+    encrypted = 0
+    invalid_files = 0
+    duplicate_nb = 0
+    already = 0
+    pending = []
+    seen_nb = set()
+
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for path, is_encrypted in walk_bookmark_files(root):
+            if is_encrypted:
+                encrypted += 1
+                if verbose:
+                    print("Skipping encrypted bookmark: %s" % os.path.relpath(path, root))
+                continue
+            scanned += 1
+            bookmark = parse_nb_bookmark(path)
+            url = bookmark["url"]
+            if not url:
+                invalid_files += 1
+                if verbose:
+                    eprint("Skipping bookmark without a URL: %s" % path)
+                continue
+            if url in seen_nb:
+                duplicate_nb += 1
+                if verbose:
+                    print("Duplicate in nb, skipping: %s" % url)
+                continue
+            seen_nb.add(url)
+            if url in existing:
+                already += 1
+                if verbose:
+                    print("Already in buku: %s" % url)
+                continue
+            pending.append(bookmark)
+
+    details = ["%d scanned" % scanned]
+    if duplicate_nb:
+        details.append("%d duplicate in nb" % duplicate_nb)
+    if invalid_files:
+        details.append("%d invalid" % invalid_files)
+    if encrypted:
+        details.append("%d encrypted skipped" % encrypted)
+    details_text = " (" + ", ".join(details) + ")"
+
+    if dry:
+        if pending:
+            print("Dry run: would add %d bookmark(s) to buku:" % len(pending))
+            for bookmark in pending:
+                print("  + %s : %s" % (bookmark["title"] or "(no title)", bookmark["url"]))
+        else:
+            print("Dry run: no new bookmarks to add to buku.")
+        print("Export (nb -> buku) [dry run]: would add %d, %d already in buku, 0 failed%s"
+              % (len(pending), already, details_text))
+        return 0
+
+    added = 0
+    failed = 0
+    for bookmark in pending:
+        url = bookmark["url"]
+        command = [buku_bin, "--nostdin", "--np", "--tacit", "--offline", "-a", url]
+        if bookmark["title"]:
+            command.append("--title=" + bookmark["title"])
+        if bookmark["tags"]:
+            command.append("--tag=" + ",".join(bookmark["tags"]))
+        if bookmark["comment"]:
+            command.append("--comment=" + bookmark["comment"])
+        try:
+            proc = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as exc:
+            failed += 1
+            eprint("Export failed: %s: %s" % (url, exc))
+            continue
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if proc.returncode == 0 and "already exists" in output:
+            already += 1
+            if verbose:
+                print("Already in buku: %s" % url)
+            continue
+        if proc.returncode == 0 and "[ERROR]" not in output:
+            added += 1
+            print("Added: %s : %s" % (bookmark["title"] or "(no title)", url))
+        else:
+            failed += 1
+            eprint("Export failed: %s" % url)
+            if output:
+                eprint(output)
+
+    print("Export (nb -> buku): %d added, %d already in buku, %d failed%s"
+          % (added, already, failed, details_text))
+    return 1 if failed else 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        eprint("buku plugin internal error: missing mode")
+        return 2
+    mode = sys.argv[1]
+    args = sys.argv[2:]
+    try:
+        if mode == "import-plan":
+            return mode_import_plan(args)
+        if mode == "record-fields":
+            return mode_record_fields(args)
+        if mode == "has-url":
+            return mode_has_url(args)
+        if mode == "export":
+            return mode_export(args)
+    except BrokenPipeError:
+        return 0
+    except Exception as exc:
+        eprint("buku plugin internal error: %s" % exc)
+        return 1
+    eprint("buku plugin internal error: unknown mode '%s'" % mode)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+}
+
+# ---------------------------------------------------------------------------
+# import
+# ---------------------------------------------------------------------------
+
+_buku_plugin_import() {
+  local _to="${NB_BUKU_DEFAULT_NOTEBOOK}:"
+  local _dry_run=0
+  local _verbose=0
+
+  while (($#)); do
+    case "${1:-}" in
+      --to)
+        if (($# < 2)); then
+          _buku_plugin_error "--to requires a value"
+          return 1
+        fi
+        _to="${2:-}"
+        shift 2
+        ;;
+      --to=*)
+        _to="${1#*=}"
+        shift
+        ;;
+      --dry-run|--dryrun|-n)
+        _dry_run=1
+        shift
+        ;;
+      --verbose|-v)
+        _verbose=1
+        shift
+        ;;
+      -h|--help|help)
+        _buku_plugin_usage
+        return 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        _buku_plugin_error "unknown option for import: ${1}"
+        return 1
+        ;;
+      *)
+        _buku_plugin_error "unexpected argument for import: ${1}"
+        return 1
+        ;;
+    esac
+  done
+
+  if (($#)); then
+    _buku_plugin_error "unexpected argument for import: ${1}"
+    return 1
+  fi
+
+  _buku_plugin_parse_selector "${_to}" || return 1
+  local _notebook="${_BUKU_SEL_NOTEBOOK}"
+  local _folder="${_BUKU_SEL_FOLDER}"
+  local _label
+  _label="$(_buku_plugin_selector_label "${_notebook}" "${_folder}")"
+
+  _buku_plugin_require_tools || return $?
+
+  local _nb_path=""
+  if ! _nb_path="$(_buku_plugin_notebook_path "${_notebook}")"; then
+    _nb_path=""
+  fi
+
+  local _tmp=""
+  _tmp="$(mktemp -d "${TMPDIR:-/tmp}/nb-buku.XXXXXX")" || {
+    _buku_plugin_error "unable to create temporary directory"
+    return 1
+  }
+
+  local _records_json=""
+  local _fetch_rc=0
+  _records_json="$(_buku_plugin_records_json)" || _fetch_rc=$?
+  if (( _fetch_rc != 0 )); then
+    rm -rf "${_tmp}" || true
+    return "${_fetch_rc}"
+  fi
+
+  if ! printf '%s' "${_records_json}" > "${_tmp}/records.json"; then
+    _buku_plugin_error "unable to write temporary records file"
+    rm -rf "${_tmp}" || true
+    return 1
+  fi
+
+  local _py_rc=0
+  _buku_plugin_python import-plan \
+    "${_tmp}/records.json" \
+    "${_nb_path}" \
+    "${_tmp}/plan.nul" \
+    "${_tmp}/counts" \
+    "${_dry_run}" \
+    "${_verbose}" || _py_rc=$?
+  if (( _py_rc != 0 )); then
+    rm -rf "${_tmp}" || true
+    return "${_py_rc}"
+  fi
+
+  local _total=0
+  local _existing=0
+  local _buku_dups=0
+  local _invalid=0
+  local _to_add=0
+  {
+    IFS= read -r _total || true
+    IFS= read -r _existing || true
+    IFS= read -r _buku_dups || true
+    IFS= read -r _invalid || true
+    IFS= read -r _to_add || true
+  } < "${_tmp}/counts"
+  _total="${_total:-0}"
+  _existing="${_existing:-0}"
+  _buku_dups="${_buku_dups:-0}"
+  _invalid="${_invalid:-0}"
+  _to_add="${_to_add:-0}"
+
+  local _added=0
+  local _failed=0
+
+  if (( ! _dry_run && _to_add > 0 )); then
+    if ! _buku_plugin_ensure_notebook "${_notebook}"; then
+      _buku_plugin_error "unable to create or find notebook '${_notebook}'"
+      rm -rf "${_tmp}" || true
+      return 1
+    fi
+
+    local _url=""
+    local _title=""
+    local _tags=""
+    local _comment=""
+    local _out=""
+    local _add_rc=0
+
+    while IFS= read -r -d '' _url \
+      && IFS= read -r -d '' _title \
+      && IFS= read -r -d '' _tags \
+      && IFS= read -r -d '' _comment; do
+      _out=""
+      _add_rc=0
+      _out="$(_buku_plugin_nb_add "${_notebook}" "${_folder}" "${_url}" "${_title}" "${_tags}" "${_comment}" 2>&1)" || _add_rc=$?
+      if (( _add_rc == 0 )); then
+        _added=$((_added + 1))
+        if (( _verbose )); then
+          printf '%s\n' "${_out}"
+        fi
+      else
+        _failed=$((_failed + 1))
+        _buku_plugin_error "failed to add nb bookmark: ${_url}"
+        if [[ -n "${_out}" ]]; then
+          printf '%s\n' "${_out}" >&2
+        fi
+      fi
+    done < "${_tmp}/plan.nul"
+  fi
+
+  local _details=""
+  if (( _buku_dups > 0 || _invalid > 0 )); then
+    _details=" (${_total} in buku"
+    if (( _buku_dups > 0 )); then
+      _details="${_details}, ${_buku_dups} duplicate in buku"
+    fi
+    if (( _invalid > 0 )); then
+      _details="${_details}, ${_invalid} invalid"
+    fi
+    _details="${_details})"
+  fi
+
+  if (( _dry_run )); then
+    printf 'Import (buku -> nb) [dry run]: would add %d to %s, %d already in nb, 0 failed%s\n' \
+      "${_to_add}" "${_label}" "${_existing}" "${_details}"
+  else
+    printf 'Import (buku -> nb): %d added to %s, %d already in nb, %d failed%s\n' \
+      "${_added}" "${_label}" "${_existing}" "${_failed}" "${_details}"
+  fi
+
+  rm -rf "${_tmp}" || true
+
+  if (( _failed > 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# export
+# ---------------------------------------------------------------------------
+
+_buku_plugin_export() {
+  local _from="${NB_BUKU_DEFAULT_NOTEBOOK}:"
+  local _from_given=0
+  local _all=0
+  local _dry_run=0
+  local _verbose=0
+
+  while (($#)); do
+    case "${1:-}" in
+      --from)
+        if (($# < 2)); then
+          _buku_plugin_error "--from requires a value"
+          return 1
+        fi
+        _from="${2:-}"
+        _from_given=1
+        shift 2
+        ;;
+      --from=*)
+        _from="${1#*=}"
+        _from_given=1
+        shift
+        ;;
+      --all)
+        _all=1
+        shift
+        ;;
+      --dry-run|--dryrun|-n)
+        _dry_run=1
+        shift
+        ;;
+      --verbose|-v)
+        _verbose=1
+        shift
+        ;;
+      -h|--help|help)
+        _buku_plugin_usage
+        return 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        _buku_plugin_error "unknown option for export: ${1}"
+        return 1
+        ;;
+      *)
+        _buku_plugin_error "unexpected argument for export: ${1}"
+        return 1
+        ;;
+    esac
+  done
+
+  if (($#)); then
+    _buku_plugin_error "unexpected argument for export: ${1}"
+    return 1
+  fi
+
+  if (( _all && _from_given )); then
+    _buku_plugin_error "--from and --all cannot be used together"
+    return 1
+  fi
+
+  local _notebook=""
+  local _folder=""
+  local _nb_path=""
+  local _source_mode="path"
+
+  if (( _all )); then
+    _source_mode="all"
+  else
+    _buku_plugin_parse_selector "${_from}" || return 1
+    _notebook="${_BUKU_SEL_NOTEBOOK}"
+    _folder="${_BUKU_SEL_FOLDER}"
+    if ! _nb_path="$(_buku_plugin_notebook_path "${_notebook}")"; then
+      _buku_plugin_error "notebook not found: ${_notebook}"
+      return 1
+    fi
+    if [[ -n "${_folder}" && ! -d "${_nb_path}/${_folder}" ]]; then
+      _buku_plugin_error "folder not found: ${_notebook}:${_folder}/"
+      return 1
+    fi
+  fi
+
+  _buku_plugin_require_tools || return $?
+
+  local _bin
+  _bin="$(_buku_plugin_buku_bin)"
+
+  local _tmp=""
+  _tmp="$(mktemp -d "${TMPDIR:-/tmp}/nb-buku.XXXXXX")" || {
+    _buku_plugin_error "unable to create temporary directory"
+    return 1
+  }
+
+  local _records_json=""
+  local _fetch_rc=0
+  _records_json="$(_buku_plugin_records_json)" || _fetch_rc=$?
+  if (( _fetch_rc != 0 )); then
+    rm -rf "${_tmp}" || true
+    return "${_fetch_rc}"
+  fi
+
+  if ! printf '%s' "${_records_json}" > "${_tmp}/records.json"; then
+    _buku_plugin_error "unable to write temporary records file"
+    rm -rf "${_tmp}" || true
+    return 1
+  fi
+
+  local _py_rc=0
+  _buku_plugin_python export \
+    "${_tmp}/records.json" \
+    "${_bin}" \
+    "${_dry_run}" \
+    "${_verbose}" \
+    "${_source_mode}" \
+    "${NB_DIR:-}" \
+    "${_nb_path}" \
+    "${_folder}" || _py_rc=$?
+
+  rm -rf "${_tmp}" || true
+  return "${_py_rc}"
+}
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+_buku_plugin_sync() {
+  local _to="${NB_BUKU_DEFAULT_NOTEBOOK}:"
+  local _from="${NB_BUKU_DEFAULT_NOTEBOOK}:"
+  local _from_given=0
+  local _all=0
+  local _dry_run=0
+  local _verbose=0
+
+  while (($#)); do
+    case "${1:-}" in
+      --to)
+        if (($# < 2)); then
+          _buku_plugin_error "--to requires a value"
+          return 1
+        fi
+        _to="${2:-}"
+        shift 2
+        ;;
+      --to=*)
+        _to="${1#*=}"
+        shift
+        ;;
+      --from)
+        if (($# < 2)); then
+          _buku_plugin_error "--from requires a value"
+          return 1
+        fi
+        _from="${2:-}"
+        _from_given=1
+        shift 2
+        ;;
+      --from=*)
+        _from="${1#*=}"
+        _from_given=1
+        shift
+        ;;
+      --all)
+        _all=1
+        shift
+        ;;
+      --dry-run|--dryrun|-n)
+        _dry_run=1
+        shift
+        ;;
+      --verbose|-v)
+        _verbose=1
+        shift
+        ;;
+      -h|--help|help)
+        _buku_plugin_usage
+        return 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        _buku_plugin_error "unknown argument for sync: ${1}"
+        return 1
+        ;;
+    esac
+  done
+
+  if (($#)); then
+    _buku_plugin_error "unexpected argument for sync: ${1}"
+    return 1
+  fi
+
+  if (( _all && _from_given )); then
+    _buku_plugin_error "--from and --all cannot be used together"
+    return 1
+  fi
+
+  # Validate both ends before doing anything.
+  _buku_plugin_parse_selector "${_to}" || return 1
+  if (( ! _all )); then
+    _buku_plugin_parse_selector "${_from}" || return 1
+  fi
+
+  _buku_plugin_require_tools || return $?
+
+  local -a _import_args=(--to "${_to}")
+  local -a _export_args=()
+  if (( _all )); then
+    _export_args+=(--all)
+  else
+    _export_args+=(--from "${_from}")
+  fi
+  if (( _dry_run )); then
+    _import_args+=(--dry-run)
+    _export_args+=(--dry-run)
+  fi
+  if (( _verbose )); then
+    _import_args+=(--verbose)
+    _export_args+=(--verbose)
+  fi
+
+  local _imp_rc=0
+  _buku_plugin_import "${_import_args[@]}" || _imp_rc=$?
+
+  if (( _imp_rc == 2 || _imp_rc == 127 )); then
+    return "${_imp_rc}"
+  fi
+
+  local _exp_rc=0
+  _buku_plugin_export "${_export_args[@]}" || _exp_rc=$?
+
+  if (( _imp_rc != 0 || _exp_rc != 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# add
+# ---------------------------------------------------------------------------
+
+_buku_plugin_add() {
+  local _to="${NB_BUKU_DEFAULT_NOTEBOOK}:"
+  local _url=""
+  local _tags=""
+  local _title=""
+  local _comment=""
+  local _offline=0
+  local _dry_run=0
+  local _verbose=0
+
+  while (($#)); do
+    case "${1:-}" in
+      --to)
+        if (($# < 2)); then
+          _buku_plugin_error "--to requires a value"
+          return 1
+        fi
+        _to="${2:-}"
+        shift 2
+        ;;
+      --to=*)
+        _to="${1#*=}"
+        shift
+        ;;
+      --tags|-t)
+        if (($# < 2)); then
+          _buku_plugin_error "${1:-} requires a value"
+          return 1
+        fi
+        _tags="${2:-}"
+        shift 2
+        ;;
+      --tags=*)
+        _tags="${1#*=}"
+        shift
+        ;;
+      --title)
+        if (($# < 2)); then
+          _buku_plugin_error "--title requires a value"
+          return 1
+        fi
+        _title="${2:-}"
+        shift 2
+        ;;
+      --title=*)
+        _title="${1#*=}"
+        shift
+        ;;
+      --comment|-c)
+        if (($# < 2)); then
+          _buku_plugin_error "${1:-} requires a value"
+          return 1
+        fi
+        _comment="${2:-}"
+        shift 2
+        ;;
+      --comment=*|-c=*)
+        _comment="${1#*=}"
+        shift
+        ;;
+      --offline)
+        _offline=1
+        shift
+        ;;
+      --dry-run|--dryrun|-n)
+        _dry_run=1
+        shift
+        ;;
+      --verbose|-v)
+        _verbose=1
+        shift
+        ;;
+      -h|--help|help)
+        _buku_plugin_usage
+        return 0
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        _buku_plugin_error "unknown option for add: ${1}"
+        return 1
+        ;;
+      *)
+        if [[ -n "${_url}" ]]; then
+          _buku_plugin_error "add accepts exactly one URL (got extra: ${1})"
+          return 1
+        fi
+        _url="${1:-}"
+        shift
+        ;;
+    esac
+  done
+
+  if (($#)); then
+    if [[ -n "${_url}" ]]; then
+      _buku_plugin_error "add accepts exactly one URL (got extra: ${1})"
+      return 1
+    fi
+    _url="${1:-}"
+    shift
+  fi
+
+  if [[ -z "${_url}" ]]; then
+    _buku_plugin_error "add requires a URL"
+    return 1
+  fi
+
+  _buku_plugin_parse_selector "${_to}" || return 1
+  local _notebook="${_BUKU_SEL_NOTEBOOK}"
+  local _folder="${_BUKU_SEL_FOLDER}"
+
+  _buku_plugin_require_tools || return $?
+
+  local _bin
+  _bin="$(_buku_plugin_buku_bin)"
+
+  local _tmp=""
+  _tmp="$(mktemp -d "${TMPDIR:-/tmp}/nb-buku.XXXXXX")" || {
+    _buku_plugin_error "unable to create temporary directory"
+    return 1
+  }
+
+  local _records_json=""
+  local _fetch_rc=0
+  _records_json="$(_buku_plugin_records_json)" || _fetch_rc=$?
+  if (( _fetch_rc != 0 )); then
+    rm -rf "${_tmp}" || true
+    return "${_fetch_rc}"
+  fi
+  if ! printf '%s' "${_records_json}" > "${_tmp}/before.json"; then
+    _buku_plugin_error "unable to write temporary records file"
+    rm -rf "${_tmp}" || true
+    return 1
+  fi
+
+  local _in_buku=0
+  local _probe_rc=0
+  _buku_plugin_python record-fields "${_tmp}/before.json" "${_url}" \
+    > "${_tmp}/fields.nul" 2>/dev/null || _probe_rc=$?
+  if (( _probe_rc == 0 )); then
+    _in_buku=1
+  else
+    rm -f "${_tmp}/fields.nul" || true
+  fi
+
+  local _buku_added=0
+
+  if (( _in_buku )); then
+    if (( _verbose )); then
+      printf 'buku: URL already exists, using the existing record: %s\n' "${_url}"
+    fi
+    if [[ -n "${_title}${_tags}${_comment}" ]]; then
+      _buku_plugin_warn "URL already exists in buku; --title/--tags/--comment are ignored (edit with \`buku -u\`)."
+    fi
+  else
+    if (( _dry_run )); then
+      printf '[dry-run] would add to buku: %s\n' "${_url}"
+    else
+      local -a _buku_args=(--nostdin --np --tacit -a "${_url}")
+      if (( _offline )); then
+        _buku_args+=(--offline)
+      fi
+      if [[ -n "${_title}" ]]; then
+        _buku_args+=("--title=${_title}")
+      fi
+      if [[ -n "${_tags}" ]]; then
+        _buku_args+=("--tag=${_tags}")
+      fi
+      if [[ -n "${_comment}" ]]; then
+        _buku_args+=("--comment=${_comment}")
+      fi
+
+      local _add_out=""
+      local _add_rc=0
+      _add_out="$("${_bin}" "${_buku_args[@]}" 2>&1)" || _add_rc=$?
+      if (( _add_rc != 0 )) || [[ "${_add_out}" == *"[ERROR]"* ]]; then
+        _buku_plugin_error "failed to add to buku: ${_url}"
+        if [[ -n "${_add_out}" ]]; then
+          printf '%s\n' "${_add_out}" >&2
+        fi
+        rm -rf "${_tmp}" || true
+        return 1
+      fi
+      _buku_added=1
+      if (( _verbose )) && [[ -n "${_add_out}" ]]; then
+        printf '%s\n' "${_add_out}"
+      fi
+    fi
+
+    if (( _dry_run )); then
+      # Continue below to decide whether nb would need the bookmark.
+      :
+    else
+      _records_json=""
+      _fetch_rc=0
+      _records_json="$(_buku_plugin_records_json)" || _fetch_rc=$?
+      if (( _fetch_rc != 0 )); then
+        rm -rf "${_tmp}" || true
+        return "${_fetch_rc}"
+      fi
+      if ! printf '%s' "${_records_json}" > "${_tmp}/after.json"; then
+        _buku_plugin_error "unable to write temporary records file"
+        rm -rf "${_tmp}" || true
+        return 1
+      fi
+      _probe_rc=0
+      _buku_plugin_python record-fields "${_tmp}/after.json" "${_url}" \
+        > "${_tmp}/fields.nul" 2>/dev/null || _probe_rc=$?
+      if (( _probe_rc != 0 )); then
+        _buku_plugin_error "buku did not return the newly added record: ${_url}"
+        rm -rf "${_tmp}" || true
+        return 1
+      fi
+    fi
+  fi
+
+  local _nb_path=""
+  if ! _nb_path="$(_buku_plugin_notebook_path "${_notebook}")"; then
+    _nb_path=""
+  fi
+
+  local _in_nb=0
+  if [[ -n "${_nb_path}" ]]; then
+    local _has_rc=0
+    _buku_plugin_python has-url "${_nb_path}" "${_url}" || _has_rc=$?
+    if (( _has_rc == 0 )); then
+      _in_nb=1
+    fi
+  fi
+
+  local _nb_added=0
+  local _target_display="${_notebook}"
+  if [[ -n "${_folder}" ]]; then
+    _target_display="${_notebook}:${_folder}/"
+  fi
+
+  if (( _in_nb )); then
+    if (( _verbose )); then
+      printf 'nb: URL already exists in %s: %s\n' "${_target_display}" "${_url}"
+    fi
+  elif (( _dry_run )); then
+    printf '[dry-run] would add to nb %s: %s\n' "${_target_display}" "${_url}"
+  else
+    if ! _buku_plugin_ensure_notebook "${_notebook}"; then
+      _buku_plugin_error "unable to create or find notebook '${_notebook}'"
+      rm -rf "${_tmp}" || true
+      return 1
+    fi
+
+    if [[ ! -f "${_tmp}/fields.nul" ]]; then
+      _buku_plugin_error "unable to read buku record: ${_url}"
+      rm -rf "${_tmp}" || true
+      return 1
+    fi
+
+    local _rec_url=""
+    local _rec_title=""
+    local _rec_tags=""
+    local _rec_comment=""
+    {
+      IFS= read -r -d '' _rec_url || true
+      IFS= read -r -d '' _rec_title || true
+      IFS= read -r -d '' _rec_tags || true
+      IFS= read -r -d '' _rec_comment || true
+    } < "${_tmp}/fields.nul"
+
+    local _nb_out=""
+    local _nb_rc=0
+    _nb_out="$(_buku_plugin_nb_add "${_notebook}" "${_folder}" "${_rec_url:-${_url}}" "${_rec_title:-}" "${_rec_tags:-}" "${_rec_comment:-}" 2>&1)" || _nb_rc=$?
+    if (( _nb_rc != 0 )); then
+      _buku_plugin_error "failed to add nb bookmark: ${_url}"
+      if [[ -n "${_nb_out}" ]]; then
+        printf '%s\n' "${_nb_out}" >&2
+      fi
+      rm -rf "${_tmp}" || true
+      return 1
+    fi
+    _nb_added=1
+    if (( _verbose )); then
+      printf '%s\n' "${_nb_out}"
+    fi
+  fi
+
+  if (( _dry_run )); then
+    if (( _in_buku && _in_nb )); then
+      printf 'Already present in buku and nb(%s): %s\n' "${_target_display}" "${_url}"
+    fi
+    rm -rf "${_tmp}" || true
+    return 0
+  fi
+
+  local _buku_state="present"
+  local _nb_state="present"
+  if (( _buku_added )); then
+    _buku_state="added"
+  fi
+  if (( _nb_added )); then
+    _nb_state="added"
+  fi
+
+  if (( _buku_added || _nb_added )); then
+    printf 'Add: buku %s, nb(%s) %s: %s\n' \
+      "${_buku_state}" "${_target_display}" "${_nb_state}" "${_url}"
+  else
+    printf 'Already present in buku and nb(%s): %s\n' "${_target_display}" "${_url}"
+  fi
+
+  rm -rf "${_tmp}" || true
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# search
+# ---------------------------------------------------------------------------
+
+_buku_plugin_search() {
+  if (($# == 0)); then
+    _buku_plugin_error "search requires a query"
+    printf 'Usage: nb buku search [<buku-options>...] <query>...\n' >&2
+    return 1
+  fi
+
+  _buku_plugin_require_buku || return $?
+
+  local _bin
+  _bin="$(_buku_plugin_buku_bin)"
+  local _out=""
+  local _rc=0
+  _out="$("${_bin}" --nostdin --np --nc "$@" 2>&1)" || _rc=$?
+
+  if [[ "${_out}" == *"Unlock database first"* ]]; then
+    _buku_plugin_locked_error
+    return 2
+  fi
+  if [[ -n "${_out}" ]]; then
+    printf '%s\n' "${_out}"
+  fi
+  return "${_rc}"
+}
+
+# ---------------------------------------------------------------------------
+# nb subcommand entry point
+# ---------------------------------------------------------------------------
+
+_buku() {
+  local _sub="${1:-}"
+  if [[ -z "${_sub}" ]]; then
+    _buku_plugin_usage
+    return 0
+  fi
+  shift
+
+  case "${_sub}" in
+    import|i)
+      _buku_plugin_import "$@"
+      ;;
+    export|e)
+      _buku_plugin_export "$@"
+      ;;
+    sync|s)
+      _buku_plugin_sync "$@"
+      ;;
+    add|a)
+      _buku_plugin_add "$@"
+      ;;
+    search|q)
+      _buku_plugin_search "$@"
+      ;;
+    help|-h|--help)
+      _buku_plugin_usage
+      ;;
+    *)
+      _buku_plugin_error "unknown subcommand: ${_sub}"
+      printf 'Run `nb help buku` for usage.\n' >&2
+      return 1
+      ;;
+  esac
+}
